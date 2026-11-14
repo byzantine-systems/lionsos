@@ -28,6 +28,9 @@
 #include <string.h>
 #include "ff.h"			/* Declarations of FatFs API */
 #include "diskio.h"		/* Declarations of device I/O functions */
+/* START_CHRYSOPOLIS_MODIFICATION: the rename intent record */
+#include "rename_intent.h"
+/* END_CHRYSOPOLIS_MODIFICATION */
 
 
 /*--------------------------------------------------------------------------
@@ -5182,6 +5185,160 @@ FRESULT f_mkdir (
 
 
 
+/* START_CHRYSOPOLIS_MODIFICATION: the rename intent record. f_rename writes it
+ * before the new entry, and f_rename_recover completes a rename a crash cut.
+ * rename_intent.h has the format, tools/testbed's renaming.py the crash model
+ * this follows. The record is read and written in fs->win, since a FAT worker
+ * cothread's stack has no room for a sector. */
+
+/* The record's sector: the last reserved one, clear of the boot sector, FSInfo
+ * and their backups at 0, 1, 6 and 7. Zero when the volume has no room. */
+static LBA_t rename_record_sect (
+	FATFS* fs
+)
+{
+	/* fatbase is volbase plus the reserved count, so the difference cannot wrap */
+	if (fs->fs_type == FS_EXFAT || fs->fatbase - fs->volbase < RENAME_INTENT_MIN_RESERVED) return 0;
+	return fs->fatbase - 1;
+}
+
+
+/* A directory's start cluster as the record holds it. FatFs keeps the root as
+ * 0, which on FAT32 stands for the root's own cluster. */
+static DWORD rename_dir_clust (
+	FATFS* fs,
+	DWORD sclust
+)
+{
+	return (sclust == 0 && fs->fs_type == FS_FAT32) ? (DWORD)fs->dirbase : sclust;
+}
+
+
+/* Write the record and flush it. Nothing is written when the volume has no
+ * room or the sector holds someone else's bytes, and the rename then goes
+ * unprotected. */
+static FRESULT rename_record_write (
+	FATFS* fs,
+	const struct rename_intent* intent,
+	bool* written			/* Set once the record is on the disk */
+)
+{
+	*written = false;
+	LBA_t sect = rename_record_sect(fs);
+	if (sect == 0) return FR_OK;
+	FRESULT res = move_window(fs, sect);
+	if (res != FR_OK) return res;
+	struct rename_intent seen = {0};
+	if (rename_intent_decode(fs->win, SS(fs), &seen) == RENAME_INTENT_FOREIGN) return FR_OK;
+	if (!rename_intent_encode(fs->win, SS(fs), intent)) return FR_OK;
+	fs->wflag = 1;
+	res = barrier(fs);
+	*written = res == FR_OK;
+	return res;
+}
+
+
+/* Zero the record in the window, unflushed. The caller knows the sector is
+ * ours. A volume with no record sector is refused, so sector 0 is never hit. */
+static FRESULT rename_record_clear (
+	FATFS* fs
+)
+{
+	LBA_t sect = rename_record_sect(fs);
+	if (sect == 0) return FR_INT_ERR;
+	FRESULT res = move_window(fs, sect);
+	if (res == FR_OK) {
+		memset(fs->win, 0, SS(fs));
+		fs->wflag = 1;
+	}
+	return res;
+}
+
+
+/* A walk that ran off the directory's chain finds nothing. Only a disk error
+ * is an error. */
+static FRESULT rename_walk_result (
+	FRESULT res
+)
+{
+	return (res == FR_DISK_ERR) ? res : FR_OK;
+}
+
+
+/* Whether the old slot still holds the recorded entry, live, behind long name
+ * entries of the same short name. Leaves dp at the short entry. */
+static FRESULT rename_old_matches (
+	DIR* dp,
+	const struct rename_intent* intent,
+	bool* matches
+)
+{
+	FATFS *fs = dp->obj.fs;
+	FRESULT res;
+
+	*matches = false;
+	dp->obj.sclust = intent->old_dir;
+	if (intent->blk_ofs != RENAME_INTENT_NO_LFN) {
+#if FF_USE_LFN
+		BYTE sum = sum_sfn(intent->sfn);
+		res = dir_sdi(dp, intent->blk_ofs);
+		while (res == FR_OK && dp->dptr < intent->dptr) {
+			res = move_window(fs, dp->sect);
+			if (res != FR_OK) return res;
+			UINT attr = dp->dir[DIR_Attr] & AM_MASK;
+			if (dp->dir[DIR_Name] == DDEM || attr != AM_LFN || dp->dir[LDIR_Chksum] != sum) return FR_OK;
+			res = dir_next(dp, 0);
+		}
+		if (res != FR_OK) return rename_walk_result(res);
+#else
+		return FR_OK;		/* No long names here, so a record with one is not ours to act on */
+#endif
+	}
+	res = dir_sdi(dp, intent->dptr);
+	if (res != FR_OK) return rename_walk_result(res);
+	res = move_window(fs, dp->sect);
+	if (res != FR_OK) return res;
+	UINT attr = dp->dir[DIR_Attr] & AM_MASK;
+	*matches = dp->dir[DIR_Name] != DDEM && dp->dir[DIR_Name] != 0 && attr != AM_LFN
+		&& memcmp(dp->dir + DIR_Name, intent->sfn, RENAME_INTENT_NAME) == 0
+		&& ld_clust(fs, dp->dir) == intent->cluster;
+	return FR_OK;
+}
+
+
+/* Whether another live entry of the new directory starts at the recorded
+ * cluster: the twin a cut rename leaves. Dot entries and labels never count.
+ * The scan stops at the end of the table, so it covers one directory. */
+static FRESULT rename_twin_found (
+	DIR* dp,
+	const struct rename_intent* intent,
+	bool* found
+)
+{
+	FATFS *fs = dp->obj.fs;
+
+	*found = false;
+	dp->obj.sclust = intent->new_dir;
+	FRESULT res = dir_sdi(dp, 0);
+	while (res == FR_OK) {
+		res = move_window(fs, dp->sect);
+		if (res != FR_OK) return res;
+		UINT name = dp->dir[DIR_Name];
+		UINT attr = dp->dir[DIR_Attr] & AM_MASK;
+		if (name == 0) return FR_OK;		/* End of the table */
+		bool live = name != DDEM && name != '.' && attr != AM_LFN && !(attr & AM_VOL);
+		bool old = intent->new_dir == intent->old_dir && dp->dptr == intent->dptr;
+		if (live && !old && ld_clust(fs, dp->dir) == intent->cluster) {
+			*found = true;
+			return FR_OK;
+		}
+		res = dir_next(dp, 0);
+	}
+	return rename_walk_result(res);
+}
+/* END_CHRYSOPOLIS_MODIFICATION */
+
+
 /*-----------------------------------------------------------------------*/
 /* Rename a File/Directory                                               */
 /*-----------------------------------------------------------------------*/
@@ -5196,6 +5353,11 @@ FRESULT f_rename (
 	DIR djo, djn;
 	BYTE buf[FF_FS_EXFAT ? SZDIRE * 2 : SZDIRE], *dir;
 	LBA_t sect;
+	/* START_CHRYSOPOLIS_MODIFICATION: the rename intent record */
+	struct rename_intent intent = {0};
+	bool recorded = false;
+	DWORD clust;
+	/* END_CHRYSOPOLIS_MODIFICATION */
 	DEF_NAMBUF
 
 
@@ -5246,7 +5408,25 @@ FRESULT f_rename (
 					res = (djn.obj.sclust == djo.obj.sclust && djn.dptr == djo.dptr) ? FR_NO_FILE : FR_EXIST;
 				}
 				if (res == FR_NO_FILE) { 				/* It is a valid path and no name collision */
-					res = dir_register(&djn);			/* Register the new entry */
+					/* START_CHRYSOPOLIS_MODIFICATION: the intent on the disk before the new
+					 * entry. An object with no chain has nothing to share and gets none. */
+					res = FR_OK;
+					clust = ld_clust(fs, buf);
+					if (clust != 0) {
+						intent.old_dir = rename_dir_clust(fs, djo.obj.sclust);
+#if FF_USE_LFN
+						intent.blk_ofs = djo.blk_ofs;
+#else
+						intent.blk_ofs = RENAME_INTENT_NO_LFN;
+#endif
+						intent.dptr = djo.dptr;
+						memcpy(intent.sfn, buf + DIR_Name, RENAME_INTENT_NAME);
+						intent.cluster = clust;
+						intent.new_dir = rename_dir_clust(fs, djn.obj.sclust);
+						res = rename_record_write(fs, &intent, &recorded);
+					}
+					if (res == FR_OK) res = dir_register(&djn);	/* Register the new entry */
+					/* END_CHRYSOPOLIS_MODIFICATION */
 					if (res == FR_OK) {
 						dir = djn.dir;					/* Copy directory entry of the object except name */
 						memcpy(dir + 13, buf + 13, SZDIRE - 13);
@@ -5280,6 +5460,10 @@ FRESULT f_rename (
 				if (res == FR_OK) {
 					res = sync_fs(fs);
 				}
+				/* START_CHRYSOPOLIS_MODIFICATION: the rename is on the disk, so a record
+				 * left there is stale and harmless, and its clear needs no flush */
+				if (res == FR_OK && recorded) (void)rename_record_clear(fs);
+				/* END_CHRYSOPOLIS_MODIFICATION */
 			}
 /* End of the critical section */
 		}
@@ -5288,6 +5472,52 @@ FRESULT f_rename (
 
 	LEAVE_FF(fs, res);
 }
+
+
+/* START_CHRYSOPOLIS_MODIFICATION */
+/*-----------------------------------------------------------------------*/
+/* Complete a rename a crash cut                                         */
+/*-----------------------------------------------------------------------*/
+/* Run once after a mount, before any other request. When the record names a
+ * live old entry and the new directory holds its twin, the old entry goes
+ * and the removal is flushed. The record is then cleared in every case but a
+ * foreign one. The old chain is never freed, since the new entry owns it. */
+
+FRESULT f_rename_recover (
+	const TCHAR* path	/* Logical drive to recover */
+)
+{
+	FATFS *fs = 0;
+
+
+	FRESULT res = mount_volume(&path, &fs, FA_WRITE);
+	if (res != FR_OK) LEAVE_FF(fs, res);
+	LBA_t sect = rename_record_sect(fs);
+	if (sect == 0) LEAVE_FF(fs, FR_OK);			/* No room for a record */
+	res = move_window(fs, sect);
+	if (res != FR_OK) LEAVE_FF(fs, res);
+	struct rename_intent intent = {0};
+	enum rename_intent_status status = rename_intent_decode(fs->win, SS(fs), &intent);
+	if (status == RENAME_INTENT_ABSENT || status == RENAME_INTENT_FOREIGN) LEAVE_FF(fs, FR_OK);
+	if (status == RENAME_INTENT_VALID && rename_intent_in_bounds(&intent, fs->n_fatent, MAX_DIR)) {
+		DIR djo = {0}, djn = {0};
+		bool matches = false, twin = false;
+		djo.obj.fs = djn.obj.fs = fs;
+		res = rename_old_matches(&djo, &intent, &matches);
+		if (res == FR_OK && matches) res = rename_twin_found(&djn, &intent, &twin);
+		if (res == FR_OK && rename_intent_decide(matches, twin) == RENAME_INTENT_COMPLETE) {
+#if FF_USE_LFN
+			djo.blk_ofs = intent.blk_ofs;	/* djo is at the short entry */
+#endif
+			res = dir_remove(&djo);
+			if (res == FR_OK) res = barrier(fs);	/* The removal before the clear */
+		}
+	}
+	if (res == FR_OK) res = rename_record_clear(fs);
+	if (res == FR_OK) res = sync_fs(fs);
+	LEAVE_FF(fs, res);
+}
+/* END_CHRYSOPOLIS_MODIFICATION */
 
 #endif /* !FF_FS_READONLY */
 #endif /* FF_FS_MINIMIZE == 0 */

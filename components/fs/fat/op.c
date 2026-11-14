@@ -131,6 +131,12 @@ void handle_initialise(void) {
     }
     fs_initialised = true;
     FRESULT RET = f_mount(&fatfs, "", 1);
+    // START_CHRYSOPOLIS_MODIFICATION: finish a rename a crash cut before any
+    // request can see both names. A disk error fails the mount.
+    if (RET == FR_OK) {
+        RET = f_rename_recover("");
+    }
+    // END_CHRYSOPOLIS_MODIFICATION
     if (RET != FR_OK) {
         fs_initialised = false;
     }
