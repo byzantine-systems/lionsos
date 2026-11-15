@@ -1798,12 +1798,32 @@ static FRESULT dir_next (	/* FR_OK(0):succeeded, FR_NO_FILE:End of table, FR_DEN
 					if (!stretch) {								/* If no stretch, report EOT */
 						dp->sect = 0; return FR_NO_FILE;
 					}
+					/* START_CHRYSOPOLIS_MODIFICATION: on FAT, allocate the cluster on its
+					 * own, zero it, flush, and only then link it from the directory's
+					 * last cluster. Upstream links first, so a caching disk may keep the
+					 * link and lose the zeros, and the cluster's old bytes then read as
+					 * entries. Now a crash leaks a cluster at worst. */
+					if (fs->fs_type != FS_EXFAT) {
+						FRESULT res;
+
+						clst = create_chain(&dp->obj, 0);			/* A new one-cluster chain, linked from nowhere */
+						if (clst == 0) return FR_DENIED;			/* No free cluster */
+						if (clst == 1) return FR_INT_ERR;			/* Internal error */
+						if (clst == 0xFFFFFFFF) return FR_DISK_ERR;	/* Disk error */
+						if (dir_clear(fs, clst) != FR_OK) return FR_DISK_ERR;	/* Zero it */
+						if (barrier(fs) != FR_OK) return FR_DISK_ERR;	/* The zeros on the disk */
+						res = put_fat(fs, dp->clust, clst);			/* Then the link, flushed with the entry */
+						if (res != FR_OK) return res;
+					} else
+					/* END_CHRYSOPOLIS_MODIFICATION */
+					{
 					clst = create_chain(&dp->obj, dp->clust);	/* Allocate a cluster */
 					if (clst == 0) return FR_DENIED;			/* No free cluster */
 					if (clst == 1) return FR_INT_ERR;			/* Internal error */
 					if (clst == 0xFFFFFFFF) return FR_DISK_ERR;	/* Disk error */
 					if (dir_clear(fs, clst) != FR_OK) return FR_DISK_ERR;	/* Clean up the stretched table */
 					if (FF_FS_EXFAT) dp->obj.stat |= 4;			/* exFAT: The directory has been stretched */
+					}
 #else
 					if (!stretch) dp->sect = 0;					/* (this line is to suppress compiler warning) */
 					dp->sect = 0; return FR_NO_FILE;			/* Report EOT */
