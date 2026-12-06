@@ -24,4 +24,9 @@ void fs_process_completions(void (*fs_request_flag_set)(uint64_t));
 void fs_command_issue(fs_cmd_t cmd);
 void fs_command_complete(uint64_t request_id, fs_cmd_t *cmd, fs_cmpl_t *cmpl);
 void fs_set_blocking_wait(void(*f)(microkit_channel));
+/* START_CHRYSOPOLIS_MODIFICATION: a client whose blocking wait lets other
+ * threads run holds this lock across each whole command, so commands never
+ * overlap. Unset, commands run as before. */
+void fs_set_command_lock(void (*acquire)(void), void (*release)(void));
+/* END_CHRYSOPOLIS_MODIFICATION */
 int fs_command_blocking(fs_cmpl_t *cmpl, fs_cmd_t cmd);

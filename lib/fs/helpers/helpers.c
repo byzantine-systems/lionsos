@@ -28,10 +28,14 @@ struct request_metadata {
 #define NUM_BUFFERS FS_QUEUE_CAPACITY * 4
 struct buffer_metadata {
     bool used;
-} buffer_metadata[FS_QUEUE_CAPACITY];
+/* START_CHRYSOPOLIS_MODIFICATION: one entry per buffer, as the allocator scans */
+} buffer_metadata[NUM_BUFFERS];
+/* END_CHRYSOPOLIS_MODIFICATION */
 
 int fs_request_allocate(uint64_t *request_id) {
-    for (uint64_t i = 0; i < NUM_BUFFERS; i++) {
+    /* START_CHRYSOPOLIS_MODIFICATION: scan the requests, not the buffers */
+    for (uint64_t i = 0; i < FS_QUEUE_CAPACITY; i++) {
+    /* END_CHRYSOPOLIS_MODIFICATION */
         if (!request_metadata[i].used) {
             request_metadata[i].used = true;
             *request_id = i;
@@ -115,7 +119,30 @@ void fs_command_complete(uint64_t request_id, fs_cmd_t *command, fs_cmpl_t *comp
 
 void fs_set_blocking_wait(void (*f)(microkit_channel)) { blocking_wait = f; }
 
+/* START_CHRYSOPOLIS_MODIFICATION: an optional lock over each whole command */
+static void (*command_acquire)(void) = NULL;
+static void (*command_release)(void) = NULL;
+
+void fs_set_command_lock(void (*acquire)(void), void (*release)(void)) {
+    command_acquire = acquire;
+    command_release = release;
+}
+
+static int command_blocking(fs_cmpl_t *completion, fs_cmd_t cmd);
+
 int fs_command_blocking(fs_cmpl_t *completion, fs_cmd_t cmd) {
+    if (command_acquire != NULL) {
+        command_acquire();
+    }
+    int err = command_blocking(completion, cmd);
+    if (command_release != NULL) {
+        command_release();
+    }
+    return err;
+}
+
+static int command_blocking(fs_cmpl_t *completion, fs_cmd_t cmd) {
+/* END_CHRYSOPOLIS_MODIFICATION */
     assert(blocking_wait);
     uint64_t request_id;
     int err = fs_request_allocate(&request_id);
